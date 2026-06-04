@@ -1,0 +1,19 @@
+# Paste your Gemini API keys here — one per line.
+# Lines starting with # are ignored.
+#
+# How to get keys:
+#   1. Go to https://aistudio.google.com/app/apikey
+#   2. Click "Create API key" — repeat 6 times (free tier is fine)
+#   3. Paste each key below, then save this file as:  keys_to_validate.txt
+#      (keys_to_validate.txt is gitignored — your keys stay private)
+#
+# Usage:
+#   python step1_validate_keys.py   ← tests all keys
+#   python step2_write_config.py    ← writes passing keys to config/api_keys.json
+
+YOUR_GEMINI_KEY_1_HERE
+YOUR_GEMINI_KEY_2_HERE
+YOUR_GEMINI_KEY_3_HERE
+YOUR_GEMINI_KEY_4_HERE
+YOUR_GEMINI_KEY_5_HERE
+YOUR_GEMINI_KEY_6_HERE

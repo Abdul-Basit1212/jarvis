@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Sensitive config — NEVER commit
+config/api_keys.json
+
+# Logs & memory
+memory/memory.json
+memory/long_term.json
+*.log
+
+# Generated / sensitive runtime output
+validation_results.json
+keys_to_validate.txt
+
+# Knowledge graph build output (large cache, rebuild locally)
+graphify-out/
+
+# IDE
+.vscode/settings.json
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Playwright
+playwright/.auth/
