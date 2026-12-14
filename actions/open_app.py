@@ -103,12 +103,25 @@ def _launch_windows(app_name: str) -> bool:
     try:
         import pyautogui
         pyautogui.PAUSE = 0.1
-        pyautogui.press("win")
-        time.sleep(0.7)
-        pyautogui.write(app_name, interval=0.05)
-        time.sleep(0.9)
-        pyautogui.press("enter")
-        time.sleep(2.5)
+
+        # PyAutoGUI runs failSafeCheck() before EVERY call and aborts if the
+        # mouse is currently parked in a screen corner — even for keystrokes.
+        # That made this path fail outright whenever the user simply left the
+        # cursor in a corner. Suspend it for this block only: we move the mouse
+        # zero times here, so the fail-safe is protecting against nothing, and
+        # the corner-abort escape hatch stays intact for the genuinely mouse
+        # driven paths in actions/computer_control.py. Always restored below.
+        _prev_failsafe = pyautogui.FAILSAFE
+        pyautogui.FAILSAFE = False
+        try:
+            pyautogui.press("win")
+            time.sleep(0.7)
+            pyautogui.write(app_name, interval=0.05)
+            time.sleep(0.9)
+            pyautogui.press("enter")
+            time.sleep(2.5)
+        finally:
+            pyautogui.FAILSAFE = _prev_failsafe
         return True
     except Exception as e:
         print(f"[open_app] Start Menu search failed: {e}")

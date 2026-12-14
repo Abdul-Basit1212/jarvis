@@ -437,7 +437,6 @@ def test_memory_manager() -> None:
 _PKG_MAP: dict[str, str] = {
     "sounddevice":            "sounddevice",
     "google-genai":           "google.genai",
-    "google-generativeai":    "google.generativeai",
     "pillow":                 "PIL",
     "requests":               "requests",
     "beautifulsoup4":         "bs4",
@@ -458,7 +457,30 @@ _PKG_MAP: dict[str, str] = {
     "pywinauto":              "pywinauto",
     "python-pptx":            "pptx",
     "pyqt6":                  "PyQt6",
+    "ddgs":                   "ddgs",
+    "python-docx":            "docx",
+    "pdfplumber":             "pdfplumber",
+    "pypdf":                  "pypdf",
+    "pypdf2":                 "PyPDF2",
+    "pandas":                 "pandas",
+    "openpyxl":               "openpyxl",
+    "pydub":                  "pydub",
+    "audioop-lts":            "audioop",
 }
+
+
+# PyPI names this project has stopped importing.  They may still linger in
+# requirements.txt until that file is cleaned up, so test_dependencies must not
+# assert they are importable — the whole point is that nothing needs them.
+#
+#   google-generativeai: dead upstream.  memory/key_manager.py,
+#   step1_validate_keys.py and the entire tests/ tree are on `google.genai`
+#   now, so nothing in the project imports `google.generativeai` any more.
+#   Listing it here keeps test_dependencies passing BOTH while the package is
+#   still pinned in requirements.txt and after it is dropped.
+_RETIRED_PKGS: frozenset[str] = frozenset({
+    "google-generativeai",
+})
 
 
 def _parse_requirements(path: Path) -> list[str]:
@@ -467,6 +489,8 @@ def _parse_requirements(path: Path) -> list[str]:
         line = line.strip()
         if not line or line.startswith("#"):
             continue
+        line = line.split("#")[0]        # drop inline comments
+        line = line.split(";")[0]        # drop environment markers (sys_platform, python_version)
         name = line.split("==")[0].split(">=")[0].split("<=")[0].split("[")[0].strip().lower()
         if name:
             pkgs.append(name)
@@ -490,6 +514,13 @@ def test_dependencies() -> None:
         if pkg in seen:          # skip duplicates (e.g. Pillow listed twice)
             continue
         seen.add(pkg)
+        if pkg in _RETIRED_PKGS:
+            # Still pinned in requirements.txt, but no longer imported by any
+            # project or test module — importing it here would only re-emit the
+            # upstream deprecation warning for a package we deliberately dropped.
+            record(TITLE, f"{pkg}  →  retired, not imported by the project", True,
+                   "safe to remove from requirements.txt", 0.0)
+            continue
         import_name = _PKG_MAP.get(pkg, pkg.replace("-", "_"))
         t = time.perf_counter()
         try:

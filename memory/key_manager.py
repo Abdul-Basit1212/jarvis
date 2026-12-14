@@ -172,7 +172,19 @@ def get_pool_status() -> dict:
 # ── Retry-aware generate helper ───────────────────────────────────────────────
 
 def _is_rate_limit(exc: Exception) -> bool:
-    """Return True if exception is a quota/rate-limit error."""
+    """
+    Return True if exception is a quota/rate-limit error.
+
+    Works for both SDK generations:
+      * google-generativeai (legacy): google.api_core.exceptions.ResourceExhausted
+      * google-genai (modern):        google.genai.errors.ClientError(code=429)
+
+    The modern SDK's APIError.__str__ renders as "429 RESOURCE_EXHAUSTED. {...}",
+    so the substring scan below already covers it; the structured `.code` check is
+    belt-and-braces in case that message format ever changes.
+    """
+    if getattr(exc, "code", None) == 429:
+        return True
     msg = str(exc).lower()
     return any(x in msg for x in [
         "resource_exhausted", "resourceexhausted", "429",
@@ -180,24 +192,64 @@ def _is_rate_limit(exc: Exception) -> bool:
     ])
 
 
+def _normalize_contents(prompt):
+    """
+    Back-compat shim for legacy google-generativeai inline-data parts.
+
+    The legacy SDK accepted a bare {"mime_type": ..., "data": ...} dict as a part.
+    The modern SDK rejects that shape with a pydantic ValidationError and wants it
+    nested as {"inline_data": {"mime_type": ..., "data": ...}}.
+
+    Only that exact legacy shape is rewritten; strings, PIL Images, types.Part
+    objects and already-modern dicts pass through untouched.
+
+    As of the file_processor.py audio fix there is no remaining in-repo caller
+    that passes the legacy shape, so this is defensive only — keep it as a guard
+    against a regression reintroducing the bare dict, not as load-bearing code.
+    """
+    def _fix(part):
+        if isinstance(part, dict) and set(part) == {"mime_type", "data"}:
+            return {"inline_data": {"mime_type": part["mime_type"], "data": part["data"]}}
+        return part
+
+    if isinstance(prompt, list):
+        return [_fix(p) for p in prompt]
+    return _fix(prompt)
+
+
 def compute_generate(model_name: str, prompt, **kwargs):
     """
     Drop-in replacement for genai.GenerativeModel(model_name).generate_content(prompt).
     Automatically rotates to the next compute key on ResourceExhausted (429).
 
-    Supports an optional `system_instruction` kwarg that is forwarded to
-    GenerativeModel (not generate_content) so the existing call sites that
-    use system prompts continue to work unchanged.
+    Supports an optional `system_instruction` kwarg, forwarded via
+    types.GenerateContentConfig, so the existing call sites that use system
+    prompts continue to work unchanged.
+
+    `prompt` may be a plain string or a list of parts (text, PIL Images, ...) —
+    the modern SDK accepts both as `contents`.
+
+    Thread-safety: each attempt builds its own Client, so the API key is never
+    stored in process-global state. Two concurrent calls can no longer run under
+    each other's credential, and a 429 is always attributed to the key that
+    actually made the failing request.
 
     Usage:
         from memory.key_manager import compute_generate
         response = compute_generate("gemini-3.1-flash-lite", prompt)
         text = response.text
     """
-    import google.generativeai as genai
+    from google import genai as genai_new
+    from google.genai import types as genai_types
 
-    # Pop system_instruction — it's a GenerativeModel arg, not generate_content arg.
+    # Pop system_instruction — it belongs in `config`, not in the contents.
     system_instruction = kwargs.pop("system_instruction", None)
+
+    config = kwargs.pop("config", None)
+    if config is None and system_instruction:
+        config = genai_types.GenerateContentConfig(system_instruction=system_instruction)
+
+    contents = _normalize_contents(prompt)
 
     attempted: set[str] = set()
     last_err: Exception | None = None
@@ -209,12 +261,10 @@ def compute_generate(model_name: str, prompt, **kwargs):
         attempted.add(key)
 
         try:
-            genai.configure(api_key=key)
-            if system_instruction:
-                model = genai.GenerativeModel(model_name, system_instruction=system_instruction)
-            else:
-                model = genai.GenerativeModel(model_name)
-            return model.generate_content(prompt, **kwargs)
+            client = genai_new.Client(api_key=key)
+            return client.models.generate_content(
+                model=model_name, contents=contents, config=config, **kwargs
+            )
         except Exception as exc:
             if _is_rate_limit(exc):
                 print(f"[KeyManager] 🔄 429 on compute key ...{key[-6:]}, rotating...")

@@ -35,7 +35,9 @@ from unittest.mock import patch, MagicMock
 import pytest
 
 # ── project root ──────────────────────────────────────────────────────────────
-sys.path.insert(0, r'C:\Users\dondo\Documents\Jarvis')
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 # ── timing helper ─────────────────────────────────────────────────────────────
 class _Timer:
@@ -522,25 +524,70 @@ class TestConfigManager:
         assert exists is True, "config_exists() must return True for a configured project"
 
     # ------------------------------------------------------------------
-    # Test 21 — load_api_keys → dict with gemini_api_key
+    # Test 21 — load_api_keys → dict exposing at least one usable key
     # ------------------------------------------------------------------
     def test_21_load_api_keys_returns_dict(self):
-        """load_api_keys() returns a dict containing 'gemini_api_key'."""
+        """load_api_keys() returns a dict exposing at least one usable Gemini key.
+
+        The project migrated from a single ``gemini_api_key`` to the dual-pool
+        rotation design (``audio_keys`` / ``compute_keys`` plus their reserves).
+        ``step2_write_config.py`` deliberately writes ``gemini_api_key = ""``,
+        so a configuration is usable when ANY of the three sources yields a key —
+        exactly the rule enforced by ``ui.py::_check_config()``:
+            bool(compute_keys) or bool(audio_keys) or bool(gemini_api_key)
+        """
         with _Timer() as t:
             keys = self.load_api_keys()
         print(f"\n  ⏱  {t}  |  keys present: {list(keys.keys())}")
 
         assert isinstance(keys, dict),          "Must return dict"
+
+        # Legacy single-key field must still exist (it may legitimately be "").
         assert "gemini_api_key" in keys,        "Must contain 'gemini_api_key'"
         assert isinstance(keys["gemini_api_key"], str), "API key value must be a string"
-        assert len(keys["gemini_api_key"]) > 0, "API key must not be empty"
+
+        # Every pool field that is present must be a list of non-empty strings.
+        for pool in ("audio_keys", "audio_keys_reserve",
+                     "compute_keys", "compute_keys_reserve"):
+            value = keys.get(pool, [])
+            assert isinstance(value, list), \
+                   f"'{pool}' must be a list, got {type(value).__name__}"
+            for k in value:
+                assert isinstance(k, str) and k.strip(), \
+                       f"'{pool}' must hold only non-empty strings; got {k!r}"
+
+        # At least one usable key must exist — ui.py::_check_config() contract.
+        single  = keys["gemini_api_key"].strip()
+        audio   = [k for k in keys.get("audio_keys",   []) if k.strip()]
+        compute = [k for k in keys.get("compute_keys", []) if k.strip()]
+        print(f"     single={bool(single)}  audio_keys={len(audio)}  compute_keys={len(compute)}")
+        assert bool(single) or bool(audio) or bool(compute), (
+            "No usable Gemini key: 'gemini_api_key' is empty and both the "
+            "'audio_keys' and 'compute_keys' pools are empty"
+        )
+
+        # The live key manager must agree and actually hand out a key.
+        from memory import key_manager
+        resolved: list[str] = []
+        for getter in (key_manager.get_audio_key, key_manager.get_compute_key):
+            try:
+                resolved.append(getter())
+            except RuntimeError:
+                resolved.append("")      # that pool is empty — OK while the other works
+        assert any(k.strip() for k in resolved), (
+            "key_manager resolved no usable key from either the audio or the "
+            f"compute pool (pool status: {key_manager.get_pool_status()})"
+        )
 
     # ------------------------------------------------------------------
     # Test 22 — save_api_keys → verify save, then restore original
     # ------------------------------------------------------------------
     def test_22_save_and_restore_api_key(self):
         """save_api_keys() persists the key; original is restored after test."""
-        CONFIG_FILE = Path(r'C:\Users\dondo\Documents\Jarvis\config\api_keys.json')
+        # Use the very path config_manager writes to — never a hardcoded one.
+        from memory.config_manager import CONFIG_FILE
+
+        assert CONFIG_FILE.exists(), f"config file missing: {CONFIG_FILE}"
 
         # Capture the full original file content for a safe restore
         original_content = CONFIG_FILE.read_text(encoding="utf-8")
@@ -560,10 +607,14 @@ class TestConfigManager:
             assert fresh.get("gemini_api_key") == TEST_KEY, \
                    "Saved key must equal the test placeholder"
 
-            # Other keys (e.g. os_system) must be preserved
-            for k in original_keys:
+            # Other keys (os_system, camera_index, and the rotation pools)
+            # must be preserved byte-for-byte — save_api_keys only owns
+            # 'gemini_api_key'.
+            for k, v in original_keys.items():
                 if k != "gemini_api_key":
                     assert k in fresh, f"save_api_keys must not drop existing key '{k}'"
+                    assert fresh[k] == v, \
+                           f"save_api_keys must not alter existing key '{k}': {v!r} → {fresh[k]!r}"
 
         finally:
             # Unconditional restore — even if assertions fail
@@ -571,6 +622,8 @@ class TestConfigManager:
             restored = self.load_api_keys()
             assert restored.get("gemini_api_key") == original_key, \
                    "Original API key must be fully restored after test"
+            assert restored == original_keys, \
+                   "Full original config must be restored after test"
 
 
 # ─────────────────────────────────────────────────────────────────────────────

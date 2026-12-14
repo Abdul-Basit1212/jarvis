@@ -10,11 +10,32 @@ keys_to_validate.txt is gitignored — your keys will never be committed.
 """
 
 import concurrent.futures
+import json
 import sys
 from pathlib import Path
-import google.generativeai as genai
 
-KEYS_FILE = Path(__file__).parent / "keys_to_validate.txt"
+
+def _enable_utf8_console() -> None:
+    """
+    Allow emoji output on a legacy Windows console (cp1252) without the caller
+    having to set PYTHONIOENCODING. Safe when stdout/stderr is a pipe, a file,
+    already UTF-8, detached, or absent (pythonw) — it must never raise.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+_enable_utf8_console()
+
+from google import genai  # noqa: E402  (imported after console setup on purpose)
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+KEYS_FILE = SCRIPT_DIR / "keys_to_validate.txt"
+RESULTS_FILE = SCRIPT_DIR / "validation_results.json"
+MODEL = "gemini-3.1-flash-lite"
 
 if not KEYS_FILE.exists():
     print("❌ keys_to_validate.txt not found.")
@@ -37,10 +58,14 @@ print(f"🔑 Found {len(keys)} key(s) to validate.\n")
 def test_key(idx_key):
     idx, key = idx_key
     try:
-        genai.configure(api_key=key)
-        m = genai.GenerativeModel("gemini-3.1-flash-lite")
-        r = m.generate_content("Reply with OK only.")
-        text = r.text.strip()[:20]
+        # One client per key: google-genai is per-client, so parallel threads
+        # never clobber each other's credentials.
+        client = genai.Client(api_key=key)
+        r = client.models.generate_content(
+            model=MODEL,
+            contents="Reply with OK only.",
+        )
+        text = (r.text or "").strip()[:20]
         return idx, key, "PASS", text
     except Exception as e:
         return idx, key, "FAIL", str(e)[:80]
@@ -59,6 +84,5 @@ print(f"\nPassing: {len(passing)}/{total}")
 print(f"Failing: {len(failing)}/{total}")
 
 # Store results for Step 2
-import json
-with open("validation_results.json", "w") as f:
+with open(RESULTS_FILE, "w", encoding="utf-8") as f:
     json.dump({"passing": passing, "failing": failing}, f)

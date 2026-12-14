@@ -1069,6 +1069,7 @@ class MainWindow(QMainWindow):
         self._cam_sig.connect(self._show_camera_preview)
 
         self._overlay: SetupOverlay | None = None
+        self._cam_preview: QWidget | None = None
         self._ready = self._check_config()
         if not self._ready:
             self._show_setup()
@@ -1423,9 +1424,26 @@ class MainWindow(QMainWindow):
             """)
 
     def _show_camera_preview(self, jpeg_bytes: bytes):
-        """Show a small floating window with what the camera captured."""
+        """Show a small floating window with what the camera captured.
+
+        GUI thread only — reached via the _cam_sig signal, never called direct.
+        """
+        # Only one preview at a time; drop the previous one first.
+        if self._cam_preview is not None:
+            try:
+                self._cam_preview.close()
+            except RuntimeError:
+                pass
+            self._cam_preview = None
+
         win = QWidget(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
                       Qt.WindowType.WindowStaysOnTopHint)
+        # Keep a strong reference on the main window. `win` is a local with no
+        # Qt parent, so the only thing keeping it alive is the reference cycle
+        # win -> QTimer -> _tick closure -> win; Python's cyclic GC reclaims
+        # that within a few hundred ms and silently destroys the popup before
+        # the user can see it. Released again on every close path below.
+        self._cam_preview = win
         win.setStyleSheet(
             f"background: {C.BG}; border: 2px solid {C.PRI_DIM}; border-radius: 6px;"
         )
@@ -1451,7 +1469,6 @@ class MainWindow(QMainWindow):
             f"QPushButton {{ background: transparent; color: {C.TEXT_DIM}; border: none; }}"
             f"QPushButton:hover {{ color: {C.RED}; }}"
         )
-        close_btn.clicked.connect(win.close)
         hdr.addWidget(icon_lbl)
         hdr.addWidget(title_lbl)
         hdr.addStretch()
@@ -1490,14 +1507,20 @@ class MainWindow(QMainWindow):
         remaining = [8]
         timer = QTimer(win)
 
+        def _dismiss():
+            timer.stop()
+            win.close()
+            if self._cam_preview is win:
+                self._cam_preview = None
+
         def _tick():
             remaining[0] -= 1
             if remaining[0] <= 0:
-                timer.stop()
-                win.close()
+                _dismiss()
             else:
                 countdown_lbl.setText(f"Closing in {remaining[0]}s")
 
+        close_btn.clicked.connect(_dismiss)
         timer.timeout.connect(_tick)
         timer.start(1000)
 

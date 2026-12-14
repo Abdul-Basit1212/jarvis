@@ -6,6 +6,25 @@ import sys
 import traceback
 from pathlib import Path
 
+
+def _enable_utf8_console() -> None:
+    """
+    Allow emoji output on a legacy Windows console (cp1252) without the caller
+    having to set PYTHONIOENCODING. Safe when stdout/stderr is a pipe, a file,
+    already UTF-8, detached, or absent (pythonw) — it must never raise.
+
+    Runs before anything that prints, including the imports below, so a status
+    or traceback line can never itself crash the app.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+_enable_utf8_console()
+
 import sounddevice as sd
 from google import genai
 from google.genai import types
@@ -503,12 +522,16 @@ class JarvisLive:
         set_camera_frame_callback(lambda jpeg: self.ui.show_camera_preview(jpeg))
 
     def _on_mute_changed(self, is_muted: bool):
-        """When mic is muted, signal Gemini to process any buffered audio as a complete turn."""
+        """When mic is muted, flush any audio Gemini has buffered for this turn.
+
+        The realtime audio stream pauses while muted, so the API expects an
+        explicit audio_stream_end rather than a client_content turn — mixing
+        send_client_content into a send_realtime_input conversation makes the
+        server reject the request (websocket close 1007).
+        """
         if is_muted and self.session and self._loop:
             asyncio.run_coroutine_threadsafe(
-                self.session.send_client_content(
-                    turns={"parts": []}, turn_complete=True
-                ),
+                self.session.send_realtime_input(audio_stream_end=True),
                 self._loop
             )
 
@@ -516,10 +539,7 @@ class JarvisLive:
         if not self._loop or not self.session:
             return
         asyncio.run_coroutine_threadsafe(
-            self.session.send_client_content(
-                turns={"parts": [{"text": text}]},
-                turn_complete=True
-            ),
+            self.session.send_realtime_input(text=text),
             self._loop
         )
 
@@ -535,10 +555,7 @@ class JarvisLive:
         if not self._loop or not self.session:
             return
         asyncio.run_coroutine_threadsafe(
-            self.session.send_client_content(
-                turns={"parts": [{"text": text}]},
-                turn_complete=True
-            ),
+            self.session.send_realtime_input(text=text),
             self._loop
         )
 
@@ -738,7 +755,7 @@ class JarvisLive:
                 data = indata.tobytes()
                 loop.call_soon_threadsafe(
                     self.out_queue.put_nowait,
-                    {"data": data, "mime_type": "audio/pcm"}
+                    {"data": data, "mime_type": f"audio/pcm;rate={SEND_SAMPLE_RATE}"}
                 )
 
         try:
@@ -848,15 +865,15 @@ class JarvisLive:
             stream.close()
 
     async def run(self):
-        client = genai.Client(
-            api_key=_get_api_key(),
-            http_options={"api_version": "v1beta"}
-        )
-
         while True:
             try:
                 print("[JARVIS] 🔌 Connecting...")
                 self.ui.set_state("THINKING")
+                # Rebuilt per attempt so a rotated / promoted reserve key is picked up.
+                client = genai.Client(
+                    api_key=_get_api_key(),
+                    http_options={"api_version": "v1beta"}
+                )
                 config = self._build_config()
 
                 async with (
@@ -879,8 +896,13 @@ class JarvisLive:
                     tg.create_task(self._play_audio())
 
             except Exception as e:
-                print(f"[JARVIS] ⚠️ {e}")
+                # TaskGroup wraps failures in an ExceptionGroup — unwrap it so the
+                # real cause (e.g. an APIError from the websocket) is visible.
+                for exc in getattr(e, "exceptions", (e,)):
+                    print(f"[JARVIS] ⚠️ {type(exc).__name__}: {exc}")
                 traceback.print_exc()
+            finally:
+                self.session = None
             self.set_speaking(False)
             self.ui.set_state("THINKING")
             print("[JARVIS] 🔄 Reconnecting in 3s...")

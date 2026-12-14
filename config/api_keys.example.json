@@ -4,11 +4,13 @@
 
   "gemini_api_key": "YOUR_FALLBACK_GEMINI_KEY",
 
-  "audio_keys":         ["YOUR_AUDIO_KEY_1"],
-  "audio_keys_reserve": ["YOUR_AUDIO_KEY_2"],
+  "_pools": "audio feeds BOTH Live sessions (voice + vision), so it gets two active keys; step2_write_config.py writes this split automatically.",
+
+  "audio_keys":         ["YOUR_AUDIO_KEY_1", "YOUR_AUDIO_KEY_2"],
+  "audio_keys_reserve": ["YOUR_AUDIO_KEY_3"],
 
   "compute_keys":         ["YOUR_COMPUTE_KEY_1", "YOUR_COMPUTE_KEY_2"],
-  "compute_keys_reserve": ["YOUR_COMPUTE_KEY_3", "YOUR_COMPUTE_KEY_4"],
+  "compute_keys_reserve": ["YOUR_COMPUTE_KEY_3"],
 
   "os_system":    "windows",
   "camera_index": 0

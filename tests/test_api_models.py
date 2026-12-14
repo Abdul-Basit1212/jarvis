@@ -7,8 +7,12 @@ Tests every Gemini model used in the project for:
   - Rapid sequential throughput
   - Long-input handling
   - Edge-case / malformed prompts
-  - google.genai SDK (new SDK used by main.py)
+  - google.genai streaming + config surface (used by main.py / screen_processor)
   - Model availability via google.genai list
+
+Every test here runs against the modern ``from google import genai`` SDK.
+The legacy ``google.generativeai`` package is dead upstream and is no longer
+imported anywhere in this project, tests included.
 
 Run with:
     .venv\\Scripts\\python.exe tests/test_api_models.py
@@ -28,9 +32,40 @@ warnings.filterwarnings("ignore")
 BASE_DIR        = Path(__file__).resolve().parent.parent
 API_CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
 
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
 def _load_api_key() -> str:
-    with open(API_CONFIG_PATH, "r", encoding="utf-8") as f:
-        return json.load(f)["gemini_api_key"]
+    """Resolve a usable Gemini API key.
+
+    The project migrated from a single ``gemini_api_key`` to dual key pools
+    (``audio_keys`` / ``compute_keys`` + reserves).  ``step2_write_config.py``
+    deliberately writes ``gemini_api_key = ""``, so the pools are primary now.
+    Prefer the compute pool — that is the pool the agent pipeline and the
+    action modules draw from — then the audio pool, then the legacy field.
+    """
+    try:
+        from memory.key_manager import get_compute_key
+        key = (get_compute_key() or "").strip()
+        if key:
+            return key
+    except Exception:
+        pass   # fall through to reading the config file directly
+
+    raw = json.loads(API_CONFIG_PATH.read_text(encoding="utf-8"))
+    candidates = [
+        *raw.get("compute_keys", []),
+        *raw.get("audio_keys", []),
+        raw.get("gemini_api_key", ""),
+    ]
+    for candidate in candidates:
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+
+    raise RuntimeError(
+        f"No usable Gemini API key found in {API_CONFIG_PATH}: both key pools "
+        "and the legacy 'gemini_api_key' field are empty."
+    )
 
 API_KEY = _load_api_key()
 
@@ -69,47 +104,66 @@ def _timed_call(fn, *args, **kwargs):
     return result, (time.perf_counter() - t0) * 1_000
 
 # ===========================================================================
-# TEST 1 — Basic response tests  (google.generativeai)
+# TEST 1 — Basic response tests  (google.genai)
 # ===========================================================================
 def test_basic_responses() -> None:
-    _section("TEST 1 — Basic Response Tests  (google.generativeai)")
+    _section("TEST 1 — Basic Response Tests  (google.genai)")
 
-    import google.generativeai as genai
-    genai.configure(api_key=API_KEY)
+    from google import genai
 
+    client = genai.Client(api_key=API_KEY)
+
+    # The text models this project actually calls (agent/planner.py,
+    # agent/executor.py, actions/*).  The previous list (gemini-2.0-flash,
+    # gemini-2.5-flash, gemini-2.5-flash-lite) is dead: 2.0-flash is gone from
+    # models.list() entirely, and the 2.5-* ids now return
+    # "404 … no longer available to new users" for this project's keys.
     models = [
-        "gemini-2.5-flash-lite",
-        "gemini-2.5-flash",
-        "gemini-2.0-flash",
+        "gemini-3.1-flash-lite",
+        "gemini-3.5-flash",
     ]
+
+    failures: list[str] = []
 
     for model_name in models:
         test_label = f"Basic response — {model_name}"
         try:
-            model = genai.GenerativeModel(model_name=model_name)
-
-            def _call():
-                return model.generate_content("Reply with exactly: JARVIS_OK")
+            def _call(m=model_name):
+                return client.models.generate_content(
+                    model=m,
+                    contents="Reply with exactly: JARVIS_OK",
+                )
 
             response, ms = _timed_call(_call)
-            raw = response.text.strip()
+            raw = (response.text or "").strip()
 
             # Accept "JARVIS_OK" anywhere in a short response (some models add punctuation)
             passed = "JARVIS_OK" in raw and len(raw) < 50
             note = f'Got: "{raw[:80]}"' if not passed else f'Got: "{raw}"'
             _record(test_label, passed, ms, note)
+            if not passed:
+                failures.append(f"{test_label} — {note}")
 
         except Exception as exc:
-            _record(test_label, False, 0, f"Exception: {exc}")
+            note = f"Exception: {type(exc).__name__}: {exc}"
+            _record(test_label, False, 0, note)
+            failures.append(f"{test_label} — {note}")
+
+    assert not failures, (
+        f"{len(failures)} basic-response check(s) failed:\n  - "
+        + "\n  - ".join(failures)
+    )
 
 # ===========================================================================
-# TEST 2 — JSON output test  (planner-style, gemini-2.5-flash-lite)
+# TEST 2 — JSON output test  (planner-style, gemini-3.1-flash-lite)
 # ===========================================================================
 def test_json_output() -> None:
-    _section("TEST 2 — JSON Output Test  (planner-style, gemini-2.5-flash-lite)")
+    _section("TEST 2 — JSON Output Test  (planner-style, gemini-3.1-flash-lite)")
 
-    import google.generativeai as genai
-    genai.configure(api_key=API_KEY)
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=API_KEY)
 
     PLANNER_SYSTEM = (
         "You are a planning module. "
@@ -117,10 +171,8 @@ def test_json_output() -> None:
         "No markdown, no explanation, no code blocks."
     )
 
-    model = genai.GenerativeModel(
-        model_name="gemini-2.5-flash-lite",
-        system_instruction=PLANNER_SYSTEM,
-    )
+    # The modern SDK carries the system prompt in `config`, not on the model.
+    planner_config = types.GenerateContentConfig(system_instruction=PLANNER_SYSTEM)
 
     prompt = (
         'Goal: "Search for the weather in London and save the result to a file."\n\n'
@@ -129,15 +181,21 @@ def test_json_output() -> None:
         '"parameters": {}, "critical": true}]}'
     )
 
-    test_label = "JSON plan output — gemini-2.5-flash-lite"
+    test_label = "JSON plan output — gemini-3.1-flash-lite"
+    failures: list[str] = []
+    text = ""
     try:
         import re
 
         def _call():
-            return model.generate_content(prompt)
+            return client.models.generate_content(
+                model="gemini-3.1-flash-lite",
+                contents=prompt,
+                config=planner_config,
+            )
 
         response, ms = _timed_call(_call)
-        text = response.text.strip()
+        text = (response.text or "").strip()
 
         # Strip possible markdown fences
         text = re.sub(r"```(?:json)?", "", text).strip().rstrip("`").strip()
@@ -149,25 +207,37 @@ def test_json_output() -> None:
             + ", ".join(s.get("tool", "?") for s in plan["steps"])
         ) if passed else f"Bad structure: {text[:120]}"
         _record(test_label, passed, ms, note)
+        if not passed:
+            failures.append(f"{test_label} — {note}")
 
     except json.JSONDecodeError as exc:
-        _record(test_label, False, 0, f"JSON parse failed: {exc} | raw: {text[:120]!r}")
+        note = f"JSON parse failed: {exc} | raw: {text[:120]!r}"
+        _record(test_label, False, 0, note)
+        failures.append(f"{test_label} — {note}")
     except Exception as exc:
-        _record(test_label, False, 0, f"Exception: {exc}")
+        note = f"Exception: {type(exc).__name__}: {exc}"
+        _record(test_label, False, 0, note)
+        failures.append(f"{test_label} — {note}")
+
+    assert not failures, (
+        f"{len(failures)} JSON-output check(s) failed:\n  - "
+        + "\n  - ".join(failures)
+    )
 
 # ===========================================================================
-# TEST 3 — Stress test — 5 rapid sequential calls  (gemini-2.5-flash-lite)
+# TEST 3 — Stress test — 5 rapid sequential calls  (gemini-3.1-flash-lite)
 # ===========================================================================
 def test_rapid_sequential() -> None:
-    _section("TEST 3 — Rapid Sequential Calls  (5×, gemini-2.5-flash-lite)")
+    _section("TEST 3 — Rapid Sequential Calls  (5×, gemini-3.1-flash-lite)")
 
-    import google.generativeai as genai
-    genai.configure(api_key=API_KEY)
+    from google import genai
 
-    model   = genai.GenerativeModel(model_name="gemini-2.5-flash-lite")
+    client  = genai.Client(api_key=API_KEY)
+    MODEL   = "gemini-3.1-flash-lite"
     N       = 5
     latencies: list[float] = []
     failures = 0
+    failure_details: list[str] = []
 
     prompts = [
         "Reply with exactly: SEQ_1",
@@ -181,23 +251,26 @@ def test_rapid_sequential() -> None:
     wall_start = time.perf_counter()
 
     for i, (prompt, exp) in enumerate(zip(prompts, expected), start=1):
-        test_label = f"Sequential call {i}/{N} — gemini-2.5-flash-lite"
+        test_label = f"Sequential call {i}/{N} — {MODEL}"
         try:
             def _call(p=prompt):
-                return model.generate_content(p)
+                return client.models.generate_content(model=MODEL, contents=p)
 
             response, ms = _timed_call(_call)
-            raw    = response.text.strip()
+            raw    = (response.text or "").strip()
             passed = exp in raw
             latencies.append(ms)
             note = f'Got: "{raw[:60]}"' if not passed else ""
             _record(test_label, passed, ms, note)
             if not passed:
                 failures += 1
+                failure_details.append(f'{test_label} — expected "{exp}", got "{raw[:60]}"')
 
         except Exception as exc:
-            _record(test_label, False, 0, f"Exception: {exc}")
+            note = f"Exception: {type(exc).__name__}: {exc}"
+            _record(test_label, False, 0, note)
             failures += 1
+            failure_details.append(f"{test_label} — {note}")
             latencies.append(0)
 
     wall_ms  = (time.perf_counter() - wall_start) * 1_000
@@ -214,16 +287,21 @@ def test_rapid_sequential() -> None:
     _record(summary_label, failures == 0, wall_ms,
             f"avg={avg_ms:.0f}ms  rps={rps:.2f}")
 
+    assert not failure_details, (
+        f"{failures}/{N} sequential call(s) failed:\n  - "
+        + "\n  - ".join(failure_details)
+    )
+
 # ===========================================================================
-# TEST 4 — Long input test  (3 000-char prompt, gemini-2.5-flash)
+# TEST 4 — Long input test  (3 000-char prompt, gemini-3.5-flash)
 # ===========================================================================
 def test_long_input() -> None:
-    _section("TEST 4 — Long Input Test  (3 000 chars, gemini-2.5-flash)")
+    _section("TEST 4 — Long Input Test  (3 000 chars, gemini-3.5-flash)")
 
-    import google.generativeai as genai
-    genai.configure(api_key=API_KEY)
+    from google import genai
 
-    model = genai.GenerativeModel(model_name="gemini-2.5-flash")
+    client = genai.Client(api_key=API_KEY)
+    MODEL  = "gemini-3.5-flash"
 
     # Build a 3 000-character prompt (repeating meaningful text)
     base = (
@@ -235,35 +313,65 @@ def test_long_input() -> None:
     long_prompt = (base * 40)[:3000]
     long_prompt += "\n\nSummarise the above in ONE sentence."
 
-    test_label = f"Long input ({len(long_prompt)} chars) — gemini-2.5-flash"
+    test_label = f"Long input ({len(long_prompt)} chars) — {MODEL}"
+    failures: list[str] = []
     try:
         def _call():
-            return model.generate_content(long_prompt)
+            return client.models.generate_content(model=MODEL, contents=long_prompt)
 
         response, ms = _timed_call(_call)
-        raw    = response.text.strip()
+        raw    = (response.text or "").strip()
         passed = len(raw) > 10
         note   = f'Response length: {len(raw)} chars | snippet: "{raw[:80]}"'
         _record(test_label, passed, ms, note)
+        if not passed:
+            failures.append(f"{test_label} — {note}")
 
     except Exception as exc:
-        _record(test_label, False, 0, f"Exception: {exc}")
+        note = f"Exception: {type(exc).__name__}: {exc}"
+        _record(test_label, False, 0, note)
+        failures.append(f"{test_label} — {note}")
+
+    assert not failures, (
+        f"{len(failures)} long-input check(s) failed:\n  - "
+        + "\n  - ".join(failures)
+    )
 
 # ===========================================================================
 # TEST 5 — Error recovery — malformed / whitespace-only prompt
 # ===========================================================================
 def test_error_recovery() -> None:
-    _section("TEST 5 — Edge Case: Whitespace-Only Prompt  (gemini-2.5-flash-lite)")
+    _section("TEST 5 — Edge Case: Whitespace-Only Prompt  (gemini-3.1-flash-lite)")
 
-    import google.generativeai as genai
-    genai.configure(api_key=API_KEY)
+    from google import genai
+    from google.genai import errors as genai_errors
 
-    model = genai.GenerativeModel(model_name="gemini-2.5-flash-lite")
+    client = genai.Client(api_key=API_KEY)
+    MODEL  = "gemini-3.1-flash-lite"
 
-    test_label = "Whitespace-only prompt — no unhandled exception"
+    # What this test is actually for: a degenerate prompt must either come back
+    # with a (possibly empty) response, or be rejected by the API in a way the
+    # caller can catch and recover from.  BOTH of those are a PASS — the probe
+    # deliberately provokes an error, so an API-level rejection is the expected
+    # outcome, not a test failure.
+    #
+    # What is NOT acceptable is the SDK/test blowing up with a *programming*
+    # error (wrong kwarg, missing attribute, bad import).  Those used to be
+    # swallowed by the blanket `except Exception` below and reported as PASS,
+    # which is exactly how a broken call signature could hide here.
+    RECOVERABLE = (
+        genai_errors.APIError,   # ClientError / ServerError / 4xx / 5xx
+        ValueError,              # SDK-side rejection of empty contents
+    )
+    FATAL = (
+        TypeError, AttributeError, NameError, ImportError, KeyError, IndexError,
+    )
+
+    test_label = "Whitespace-only prompt — handled, not a crash"
+    failures: list[str] = []
     try:
         def _call():
-            return model.generate_content("   \n\t   ")
+            return client.models.generate_content(model=MODEL, contents="   \n\t   ")
 
         response, ms = _timed_call(_call)
         # Any response (even empty) counts as PASS — we just need no crash
@@ -272,52 +380,106 @@ def test_error_recovery() -> None:
         note   = f'Response: "{raw[:80]}"' if raw else "Empty response (acceptable)"
         _record(test_label, passed, ms, note)
 
-    except Exception as exc:
-        # Some SDKs raise an error on empty prompts — that's also acceptable
-        # as long as it's a *handled* exception (not a crash)
+    except FATAL as exc:
+        # A bad call signature / missing attribute is OUR bug, not the API's.
+        note = f"Programming error, not a recoverable API error: {type(exc).__name__}: {exc}"
+        _record(test_label, False, 0, note)
+        failures.append(f"{test_label} — {note}")
+
+    except RECOVERABLE as exc:
+        # The API rejected the degenerate prompt — that is the expected,
+        # recoverable outcome this test exists to confirm.  PASS.
         _record(
             test_label, True, 0,
             f"Handled exception (acceptable): {type(exc).__name__}: {str(exc)[:120]}"
         )
 
+    except Exception as exc:
+        # Anything else is unclassified — surface it instead of hiding it.
+        note = f"Unexpected exception type: {type(exc).__name__}: {str(exc)[:160]}"
+        _record(test_label, False, 0, note)
+        failures.append(f"{test_label} — {note}")
+
+    assert not failures, (
+        f"{len(failures)} error-recovery check(s) failed:\n  - "
+        + "\n  - ".join(failures)
+    )
+
 # ===========================================================================
-# TEST 6 — google.genai SDK  (new SDK used by main.py / screen_processor)
+# TEST 6 — google.genai *streaming* + config surface
+#          (the surfaces main.py / actions/screen_processor.py depend on)
 # ===========================================================================
 def test_genai_sdk() -> None:
-    _section("TEST 6 — google.genai SDK Test  (gemini-2.5-flash)")
+    """Streaming + GenerateContentConfig surface of the modern SDK.
+
+    TEST 1 already covers plain ``client.models.generate_content`` now that the
+    whole file is on ``google.genai``, so this test no longer re-checks that.
+    It covers the two surfaces TEST 1 does NOT touch and the project does use:
+      * ``generate_content_stream`` — incremental chunk delivery
+      * ``types.GenerateContentConfig(system_instruction=...)`` — the way the
+        modern SDK carries system prompts (see memory/key_manager.py).
+    Still exactly one live API call, same as before.
+    """
+    _section("TEST 6 — google.genai Streaming + Config Surface  (gemini-3.5-flash)")
+
+    failures: list[str] = []
 
     try:
         from google import genai as new_genai
         from google.genai import types as genai_types
     except ImportError as exc:
-        _record("google.genai SDK import", False, 0, f"Import failed: {exc}")
-        return
+        note = f"Import failed: {exc}"
+        _record("google.genai SDK import", False, 0, note)
+        raise AssertionError(
+            f"google.genai SDK is required but failed to import: {exc}"
+        ) from exc
 
-    test_label = "google.genai SDK — gemini-2.5-flash simple prompt"
+    _record("google.genai SDK import", True, 0, "")
+
+    test_label = "google.genai streaming — gemini-3.5-flash + system_instruction"
     try:
         client = new_genai.Client(api_key=API_KEY)
 
         def _call():
-            return client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents="Reply with exactly: GENAI_SDK_OK",
+            chunks = list(
+                client.models.generate_content_stream(
+                    model="gemini-3.5-flash",
+                    contents="Reply with exactly: GENAI_SDK_OK",
+                    config=genai_types.GenerateContentConfig(
+                        system_instruction=(
+                            "You echo the requested token verbatim and add nothing else."
+                        ),
+                    ),
+                )
             )
+            return chunks
 
-        response, ms = _timed_call(_call)
+        chunks, ms = _timed_call(_call)
 
-        # The new SDK returns a different response structure
-        try:
-            raw = response.text.strip()
-        except AttributeError:
-            # Fallback: dig into candidates
-            raw = response.candidates[0].content.parts[0].text.strip()
+        # Chunk count check — proves we really went through the streaming path.
+        chunk_label = "google.genai streaming — yielded at least one chunk"
+        chunk_ok    = len(chunks) >= 1
+        _record(chunk_label, chunk_ok, ms, f"{len(chunks)} chunk(s)")
+        if not chunk_ok:
+            failures.append(f"{chunk_label} — stream yielded 0 chunks")
+
+        raw = "".join((c.text or "") for c in chunks).strip()
 
         passed = "GENAI_SDK_OK" in raw
         note   = f'Got: "{raw[:80]}"'
         _record(test_label, passed, ms, note)
+        if not passed:
+            failures.append(f"{test_label} — {note}")
 
     except Exception as exc:
-        _record(test_label, False, 0, f"Exception: {type(exc).__name__}: {exc}")
+        note = f"Exception: {type(exc).__name__}: {exc}"
+        _record(test_label, False, 0, note)
+        failures.append(f"{test_label} — {note}")
+
+    assert not failures, (
+        f"{len(failures)} google.genai streaming check(s) failed:\n  - "
+        + "\n  - ".join(failures)
+    )
 
 # ===========================================================================
 # TEST 7 — Model availability check via google.genai
@@ -325,11 +487,14 @@ def test_genai_sdk() -> None:
 def test_model_availability() -> None:
     _section("TEST 7 — Model Availability Check  (google.genai)")
 
+    # The models this project actually depends on (see main.py LIVE_MODEL,
+    # actions/screen_processor.py, agent/planner.py, agent/executor.py).
+    # "gemini-2.0-flash" used to be listed here but has been retired by Google
+    # and no longer appears in models.list() at all.
     REQUIRED_MODELS = [
-        "gemini-2.5-flash-native-audio-preview-12-2025",
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-2.0-flash",
+        "gemini-2.5-flash-native-audio-preview-12-2025",   # main.py live audio
+        "gemini-3.5-flash",                                # planner / executor
+        "gemini-3.1-flash-lite",                           # fast path + key_manager
     ]
 
     try:
@@ -337,11 +502,13 @@ def test_model_availability() -> None:
     except ImportError as exc:
         for m in REQUIRED_MODELS:
             _record(f"Model listed — {m}", False, 0, f"SDK import failed: {exc}")
-        return
+        raise AssertionError(f"google.genai SDK is required but failed to import: {exc}")
 
-    client = new_genai.Client(api_key=API_KEY)
+    missing: list[str] = []
 
     try:
+        client = new_genai.Client(api_key=API_KEY)
+
         t0 = time.perf_counter()
         models_page = client.models.list()
         list_ms = (time.perf_counter() - t0) * 1_000
@@ -363,11 +530,21 @@ def test_model_availability() -> None:
             test_label = f"Model listed — {required}"
             note = "" if found else f"Not found in {len(available)//2} models returned"
             _record(test_label, found, list_ms, note)
+            if not found:
+                missing.append(required)
 
     except Exception as exc:
         for m in REQUIRED_MODELS:
             _record(f"Model listed — {m}", False, 0,
                     f"List call failed: {type(exc).__name__}: {str(exc)[:100]}")
+        raise AssertionError(
+            f"models.list() failed: {type(exc).__name__}: {exc}"
+        ) from exc
+
+    assert not missing, (
+        "Models required by the project are not available from the API: "
+        + ", ".join(missing)
+    )
 
 # ===========================================================================
 # FINAL REPORT

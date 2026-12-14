@@ -15,7 +15,10 @@ venv/
 env/
 
 # Sensitive config — NEVER commit
+# Pattern covers backups/variants too (api_keys.json.bak, .old, .20260614, …)
 config/api_keys.json
+config/api_keys.json.*
+*.bak
 
 # Logs & memory
 memory/memory.json

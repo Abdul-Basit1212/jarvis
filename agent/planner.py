@@ -185,7 +185,10 @@ def create_plan(goal: str, context: str = "") -> dict:
 
         plan = json.loads(text)
 
-        if "steps" not in plan or not isinstance(plan["steps"], list):
+        # An empty steps list is as unusable as a missing one — on a vague or empty
+        # goal the model replies conversationally with "steps": [], which would
+        # otherwise validate and hand the executor nothing to run.
+        if "steps" not in plan or not isinstance(plan["steps"], list) or not plan["steps"]:
             raise ValueError("Invalid plan structure")
 
         for step in plan["steps"]:

@@ -1,24 +1,50 @@
-﻿sounddevice
-google-genai
-google-generativeai
-pillow
-requests
-beautifulsoup4
-duckduckgo-search
-playwright          
-pyautogui
-pyperclip
-pygetwindow       
-opencv-python
-numpy
-mss
-Pillow
-psutil
-comtypes
-pycaw               
-win10toast          
-send2trash
-youtube-transcript-api
-pywinauto
-python-pptx
-pyqt6
+# Floors are the versions this project has been verified to run on.
+# Ceilings stop `pip install -r` from silently pulling an unreviewed major
+# release: an unpinned install already jumps google-genai 2.x→3.x and
+# opencv-python 4.x→5.x. Raise a ceiling deliberately, after testing.
+
+# ── Core: audio I/O + Gemini ────────────────────────────────────────────────
+sounddevice>=0.5.5
+google-genai>=2.7,<4            # Live API surface verified on both 2.7.0 and 3.9.0
+# google-generativeai was removed here: dead upstream (support ended) and no
+# longer imported anywhere. key_manager, the step scripts and tests are all on
+# google-genai now. Do not reintroduce it.
+
+# ── UI ──────────────────────────────────────────────────────────────────────
+pyqt6>=6.11,<7
+
+# ── Vision / screen capture ─────────────────────────────────────────────────
+pillow>=12
+opencv-python>=4.13,<5          # cv2 5.x imports clean but its runtime API is unexercised here
+numpy>=2.4,<3
+mss>=10
+
+# ── Web search & browser automation ─────────────────────────────────────────
+requests>=2.34
+beautifulsoup4>=4.14
+ddgs>=9.14                      # primary DuckDuckGo client (actions/web_search.py)
+duckduckgo-search>=8.1          # legacy fallback, kept for the except-ImportError path
+playwright>=1.60
+youtube-transcript-api>=1.2
+
+# ── System / computer control ───────────────────────────────────────────────
+pyautogui>=0.9.54
+pyperclip>=1.11
+psutil>=7.2
+send2trash>=2.1
+pygetwindow>=0.0.9 ; sys_platform == "win32"
+pywinauto>=0.6.9   ; sys_platform == "win32"
+comtypes>=1.4      ; sys_platform == "win32"
+pycaw>=20251023    ; sys_platform == "win32"
+win10toast>=0.9    ; sys_platform == "win32"
+
+# ── File processing (actions/file_processor.py) ─────────────────────────────
+python-pptx>=1.0.2
+python-docx>=1.2
+pdfplumber>=0.11
+pypdf>=7.3
+PyPDF2>=3.0.1                   # fallback PDF reader path in file_processor.py
+pandas>=2.2
+openpyxl>=3.1                   # pandas engine for .xlsx
+pydub>=0.25.1
+audioop-lts>=0.2.2 ; python_version >= "3.13"   # stdlib audioop removed in 3.13 (PEP 594); pydub needs it

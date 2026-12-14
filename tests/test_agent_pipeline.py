@@ -1,4 +1,4 @@
-"""
+r"""
 Stress-test suite for the Jarvis agent pipeline.
 
 Coverage:
@@ -69,18 +69,23 @@ def run_test(test_id: int, name: str, fn) -> None:
                          "elapsed": elapsed})
 
 
-def assert_plan(plan: dict, *, min_steps: int = 1, detail: str = "") -> tuple[bool, str]:
-    """Validate that *plan* is a well-formed plan dict."""
-    if not isinstance(plan, dict):
-        return False, f"expected dict, got {type(plan).__name__}"
+def assert_plan(plan: dict, *, min_steps: int = 1, detail: str = "") -> None:
+    """Assert that *plan* is a well-formed plan dict.
+
+    Raises AssertionError with the same diagnostics the previous tuple-returning
+    version reported.  *detail* is informational only and is printed, not asserted.
+    """
+    assert isinstance(plan, dict), f"expected dict, got {type(plan).__name__}"
     steps = plan.get("steps")
-    if not isinstance(steps, list) or len(steps) < min_steps:
-        return False, f"steps list too short (got {len(steps) if isinstance(steps, list) else steps!r})"
+    assert isinstance(steps, list) and len(steps) >= min_steps, (
+        f"steps list too short (got {len(steps) if isinstance(steps, list) else steps!r}, "
+        f"need >= {min_steps})"
+    )
     for s in steps:
         for key in ("step", "tool", "description", "parameters"):
-            if key not in s:
-                return False, f"step missing key '{key}': {s}"
-    return True, detail
+            assert key in s, f"step missing key '{key}': {s}"
+    if detail:
+        print(f"  detail : {detail}")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -92,7 +97,7 @@ def test_01_simple_one_step():
     from agent.planner import create_plan
     plan = create_plan("what time is it")
     print(f"  steps  : {[s.get('tool') for s in plan.get('steps', [])]}")
-    return assert_plan(plan, min_steps=1)
+    assert_plan(plan, min_steps=1)
 
 
 def test_02_multi_step():
@@ -108,20 +113,17 @@ def test_02_multi_step():
     print(f"  steps  : {tools}")
 
     # Always require at least 1 structurally-valid step.
-    passed, detail = assert_plan(plan, min_steps=1)
-    if not passed:
-        return passed, detail
+    assert_plan(plan, min_steps=1)
 
     is_fallback = set(tools) == {"web_search"} and len(tools) == 1
     if is_fallback:
-        detail = (
-            "WARNING: Planner returned fallback plan (1×web_search). "
+        print(
+            "  detail : WARNING: Planner returned fallback plan (1×web_search). "
             "Gemini API quota likely exhausted — structural check passed; "
             "multi-step assertion skipped."
         )
     elif "file_controller" not in tools:
-        detail = "WARNING: file_controller not in steps (API may have simplified)"
-    return passed, detail
+        print("  detail : WARNING: file_controller not in steps (API may have simplified)")
 
 
 def test_03_app_launch():
@@ -130,10 +132,9 @@ def test_03_app_launch():
     plan = create_plan("open notepad")
     tools = [s.get("tool") for s in plan.get("steps", [])]
     print(f"  steps  : {tools}")
-    passed, detail = assert_plan(plan, min_steps=1)
-    if passed and "open_app" not in tools:
-        detail = f"WARNING: expected open_app but got {tools}"
-    return passed, detail
+    assert_plan(plan, min_steps=1)
+    if "open_app" not in tools:
+        print(f"  detail : WARNING: expected open_app but got {tools}")
 
 
 def test_04_empty_goal_fallback():
@@ -142,7 +143,7 @@ def test_04_empty_goal_fallback():
     plan = create_plan("")
     print(f"  plan   : {plan}")
     # Must return a dict with at least one step — never raise
-    return assert_plan(plan, min_steps=1, detail="fallback plan OK")
+    assert_plan(plan, min_steps=1, detail="fallback plan OK")
 
 
 def test_05_very_long_goal():
@@ -151,7 +152,7 @@ def test_05_very_long_goal():
     plan = create_plan("x" * 2000)
     steps = plan.get("steps", [])
     print(f"  steps  : {len(steps)} step(s), first tool: {steps[0].get('tool') if steps else 'N/A'}")
-    return assert_plan(plan, min_steps=1, detail="long-goal handled gracefully")
+    assert_plan(plan, min_steps=1, detail="long-goal handled gracefully")
 
 
 def test_06_replan_on_error():
@@ -165,7 +166,7 @@ def test_06_replan_on_error():
     }
     plan = replan("search weather", [], failed_step, "network timeout")
     print(f"  steps  : {[s.get('tool') for s in plan.get('steps', [])]}")
-    return assert_plan(plan, min_steps=1, detail="replan returned valid plan")
+    assert_plan(plan, min_steps=1, detail="replan returned valid plan")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -186,8 +187,9 @@ def test_07_analyze_network_timeout():
 
     valid_decisions = {ErrorDecision.RETRY, ErrorDecision.REPLAN,
                        ErrorDecision.SKIP, ErrorDecision.ABORT}
-    passed = isinstance(decision, ErrorDecision) and decision in valid_decisions
-    return passed, f"decision={decision}"
+    assert isinstance(decision, ErrorDecision), \
+           f"decision must be an ErrorDecision, got {type(decision).__name__}: {decision!r}"
+    assert decision in valid_decisions, f"decision={decision} is not a valid ErrorDecision"
 
 
 def test_08_analyze_critical_step():
@@ -203,9 +205,10 @@ def test_08_analyze_critical_step():
     print(f"  reason   : {result.get('reason', '')}")
 
     # Critical steps must never be silently skipped
-    passed = isinstance(decision, ErrorDecision) and decision != ErrorDecision.SKIP
-    detail = "critical step correctly escalated" if passed else "SKIP returned for critical step!"
-    return passed, detail
+    assert isinstance(decision, ErrorDecision), \
+           f"decision must be an ErrorDecision, got {type(decision).__name__}: {decision!r}"
+    assert decision != ErrorDecision.SKIP, "SKIP returned for critical step!"
+    print("  detail : critical step correctly escalated")
 
 
 def test_09_max_attempts_no_api():
@@ -224,10 +227,14 @@ def test_09_max_attempts_no_api():
 
     fast_enough = elapsed < 2.0          # well under any network round-trip
     is_replan   = decision == ErrorDecision.REPLAN
-    passed      = fast_enough and is_replan
-    detail      = (f"decision={decision}, elapsed={elapsed:.3f}s, "
-                   f"fast={fast_enough}, replan={is_replan}")
-    return passed, detail
+    print(f"  detail : decision={decision}, elapsed={elapsed:.3f}s, "
+          f"fast={fast_enough}, replan={is_replan}")
+
+    assert fast_enough, (
+        f"analyze_error took {elapsed:.3f}s at max attempts — it must short-circuit "
+        "without an API call (<2.0s)"
+    )
+    assert is_replan, f"expected ErrorDecision.REPLAN at max attempts, got {decision!r}"
 
 
 def test_10_generate_fix():
@@ -243,9 +250,8 @@ def test_10_generate_fix():
 
     required_keys = {"step", "tool", "description", "parameters"}
     missing = required_keys - set(fixed.keys())
-    passed  = not missing
-    detail  = f"missing keys: {missing}" if missing else "all required keys present"
-    return passed, detail
+    assert not missing, f"missing keys: {missing}"
+    print("  detail : all required keys present")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -257,8 +263,7 @@ def test_11_inject_context_empty():
     from agent.executor import _inject_context
     result = _inject_context({}, "web_search", {}, "")
     print(f"  result : {result!r}")
-    passed = isinstance(result, dict)
-    return passed, f"returned {type(result).__name__}"
+    assert isinstance(result, dict), f"returned {type(result).__name__}, expected dict"
 
 
 def test_12_inject_context_file_write():
@@ -281,9 +286,9 @@ def test_12_inject_context_file_write():
     print(f"  content length : {len(injected_content)} chars")
     print(f"  content preview: {injected_content[:80]}{'...' if len(injected_content) > 80 else ''}")
 
-    passed = bool(injected_content)  # content must be non-empty after injection
-    detail = "content injected successfully" if passed else "content still empty after injection"
-    return passed, detail
+    # content must be non-empty after injection
+    assert injected_content, "content still empty after injection"
+    print("  detail : content injected successfully")
 
 
 def test_13_detect_language_turkish():
@@ -299,15 +304,17 @@ def test_13_detect_language_turkish():
     print(f"  detected : {lang!r}")
 
     if "turkish" in lang.lower():
-        return True, f"got {lang!r} — live API correct"
+        print(f"  detail : got {lang!r} — live API correct")
+        return
     if "english" in lang.lower():
         # Acceptable fallback when quota is exhausted
-        return True, (
-            f"got {lang!r} — API fallback (quota exhausted). "
+        print(
+            f"  detail : got {lang!r} — API fallback (quota exhausted). "
             "This is expected behaviour; _detect_language() returns 'English' on API error."
         )
+        return
     # Any other unexpected language is a real failure
-    return False, f"Unexpected language: {lang!r}"
+    raise AssertionError(f"Unexpected language: {lang!r}")
 
 
 def test_14_detect_language_english():
@@ -315,8 +322,7 @@ def test_14_detect_language_english():
     from agent.executor import _detect_language
     lang = _detect_language("Hello world")
     print(f"  detected : {lang!r}")
-    passed = "english" in lang.lower()
-    return passed, f"got {lang!r}"
+    assert "english" in lang.lower(), f"expected English, got {lang!r}"
 
 
 # ══════════════════════════════════════════════════════════════════════════════

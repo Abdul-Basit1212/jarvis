@@ -8,6 +8,7 @@ import re
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 from typing import Optional
 
@@ -38,10 +39,46 @@ from google.genai import types as gtypes
 
 # Camera frame callback — set by JarvisLive to show preview in UI
 _camera_frame_callback = None
+# True once the callback has raised, so we log the failure once instead of
+# once per captured frame.
+_camera_frame_cb_broken = False
 
 def set_camera_frame_callback(cb) -> None:
-    global _camera_frame_callback
+    global _camera_frame_callback, _camera_frame_cb_broken
     _camera_frame_callback = cb
+    _camera_frame_cb_broken = False
+
+
+def _emit_camera_frame(jpeg: bytes) -> None:
+    """Hand a captured JPEG to the UI preview callback.
+
+    Deliberately never raises: a broken preview must not abort the capture that
+    feeds the vision model. But it must not be silent either — a bare
+    `except Exception: pass` here hid a missing UI method for an unknown length
+    of time. So the first failure is reported with a full traceback and then
+    suppressed until the callback works again (or is re-registered), which keeps
+    a permanently broken callback from spamming the log at frame rate.
+    """
+    global _camera_frame_cb_broken
+
+    cb = _camera_frame_callback
+    if cb is None:
+        return
+
+    try:
+        cb(jpeg)
+    except Exception:
+        if not _camera_frame_cb_broken:
+            _camera_frame_cb_broken = True
+            print(
+                "[Vision] ⚠️  Camera preview callback failed — further failures "
+                "will be suppressed until it recovers:"
+            )
+            traceback.print_exc()
+    else:
+        if _camera_frame_cb_broken:
+            _camera_frame_cb_broken = False
+            print("[Vision] ✅ Camera preview callback recovered")
 
 def _base_dir() -> Path:
     if getattr(sys, "frozen", False):
@@ -73,7 +110,13 @@ def _get_api_key() -> str:
     from memory.key_manager import get_audio_key
     key = get_audio_key()
     if not key:
-        raise RuntimeError("gemini_api_key not found in config.")
+        # get_audio_key() normally raises on an empty pool, so this is a
+        # belt-and-braces guard. Name the real source — the legacy single
+        # gemini_api_key field is no longer what feeds this path.
+        raise RuntimeError(
+            "No key returned from the 'audio' pool. Add keys via the Jarvis UI "
+            "or config/api_keys.json (audio_keys / audio_keys_reserve)."
+        )
     return key
 
 
@@ -206,20 +249,12 @@ def _capture_camera() -> tuple[bytes, str]:
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=_JPEG_Q)
         jpeg = buf.getvalue()
-        if _camera_frame_callback:
-            try:
-                _camera_frame_callback(jpeg)
-            except Exception:
-                pass
+        _emit_camera_frame(jpeg)
         return jpeg, "image/jpeg"
 
     _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, _JPEG_Q])
     jpeg = buf.tobytes()
-    if _camera_frame_callback:
-        try:
-            _camera_frame_callback(jpeg)
-        except Exception:
-            pass
+    _emit_camera_frame(jpeg)
     return jpeg, "image/jpeg"
 
 class _VisionSession:
@@ -229,26 +264,39 @@ class _VisionSession:
         self._session                                          = None
         self._out_queue:  Optional[asyncio.Queue]             = None
         self._audio_in:   Optional[asyncio.Queue]             = None
+        # Set ONLY while self._session is a live session; cleared for the whole
+        # window in which there is no usable session (including reconnect waits).
         self._ready_evt:  threading.Event                     = threading.Event()
         self._player                                           = None
         self._lock:       threading.Lock                       = threading.Lock()
+        self._fatal:      Optional[BaseException]              = None
 
     def start(self, player=None, timeout: float = 25.0) -> None:
         with self._lock:
-            if self._thread and self._thread.is_alive():
+            alive = bool(self._thread and self._thread.is_alive())
+            if alive:
                 if player is not None:
                     self._player = player
-                return
-            self._player = player
-            self._thread = threading.Thread(
-                target=self._run_event_loop,
-                daemon=True,
-                name="VisionSessionThread",
-            )
-            self._thread.start()
+            else:
+                self._player = player
+                self._fatal = None
+                self._thread = threading.Thread(
+                    target=self._run_event_loop,
+                    daemon=True,
+                    name="VisionSessionThread",
+                )
+                self._thread.start()
 
+        # Always bounded: the session thread either sets _ready_evt once a real
+        # session exists, or we give up here. No caller can block forever.
         if not self._ready_evt.wait(timeout=timeout):
-            raise RuntimeError(f"Vision session did not connect within {timeout}s.")
+            extra = f" Last error: {self._fatal}" if self._fatal else ""
+            raise RuntimeError(
+                f"Vision session did not connect within {timeout}s.{extra}"
+            )
+        if self._session is None:
+            # _ready_evt was set but the session died in the meantime.
+            raise RuntimeError("Vision session became unavailable while starting.")
         print("[Vision] ✅ Session ready")
 
     def analyze(self, image_bytes: bytes, mime_type: str, user_text: str) -> None:
@@ -264,9 +312,19 @@ class _VisionSession:
         return self._session is not None
 
     def _run_event_loop(self) -> None:
-        self._loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(self._loop)
-        self._loop.run_until_complete(self._session_loop())
+        try:
+            self._loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self._loop)
+            self._loop.run_until_complete(self._session_loop())
+        except BaseException as e:
+            # e.g. missing API key: _session_loop never gets to run, so start()
+            # would otherwise only see an unexplained timeout.
+            self._fatal = e
+            print(f"[Vision] ❌ Session thread died: {e!r}")
+            raise
+        finally:
+            self._session = None
+            self._ready_evt.clear()
 
     async def _session_loop(self) -> None:
         self._out_queue = asyncio.Queue(maxsize=30)
@@ -291,14 +349,19 @@ class _VisionSession:
 
         backoff = 2.0
         while True:
+            # Invariant: _ready_evt is set only between the two marked lines
+            # below, i.e. only while self._session is a live session. It stays
+            # clear while connecting and for the whole reconnect backoff.
+            self._session = None
+            self._ready_evt.clear()
             try:
                 print("[Vision] 🔌 Connecting...")
                 async with client.aio.live.connect(
                     model=_LIVE_MODEL, config=config
                 ) as session:
                     self._session = session
-                    self._ready_evt.set()
-                    backoff = 2.0  
+                    self._ready_evt.set()          # <-- set: session exists
+                    backoff = 2.0
                     print("[Vision] ✅ Connected")
 
                     async with asyncio.TaskGroup() as tg:
@@ -309,14 +372,14 @@ class _VisionSession:
             except* Exception as eg:
                 for exc in eg.exceptions:
                     print(f"[Vision] ⚠️  Session error: {exc}")
+                    self._fatal = exc
             finally:
                 self._session = None
-                self._ready_evt.clear()
+                self._ready_evt.clear()            # <-- cleared: no session
 
             print(f"[Vision] 🔄 Reconnecting in {backoff:.0f}s...")
             await asyncio.sleep(backoff)
             backoff = min(backoff * 1.5, 30.0)
-            self._ready_evt.set()  
 
     async def _send_loop(self) -> None:
         while True:

@@ -83,7 +83,7 @@ Jarvis is a real-time voice AI that **hears you, sees your screen, understands c
 | Layer | Technology |
 |---|---|
 | **AI Model** | `gemini-2.5-flash-native-audio-preview-12-2025` (live voice), `gemini-3.5-flash` (compute), `gemini-3.1-flash-lite` (planning/lite tasks) |
-| **AI SDK** | `google-genai` (new streaming SDK), `google-generativeai` (legacy SDK) |
+| **AI SDK** | `google-genai` (single SDK for both Live streaming and text/vision) |
 | **UI** | PyQt6 |
 | **Audio I/O** | `sounddevice` |
 | **Browser Automation** | Playwright (Chromium) |
@@ -491,8 +491,7 @@ pytest tests/ --cov=. --cov-report=html
 See [`requirements.txt`](requirements.txt) for the full list. Key dependencies:
 
 ```
-google-genai          # Gemini Live audio streaming
-google-generativeai   # Gemini text generation
+google-genai          # Gemini Live audio streaming + text/vision
 pyqt6                 # UI framework
 sounddevice           # Audio I/O
 playwright            # Browser automation
