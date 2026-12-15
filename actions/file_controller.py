@@ -80,10 +80,29 @@ def _resolve_path(raw: str) -> Path:
         "videos":    _get_videos(),
         "home":      Path.home(),
     }
-    lower = raw.strip().lower()
+    cleaned = raw.strip()
+    lower   = cleaned.lower()
     if lower in shortcuts:
         return shortcuts[lower]
-    return Path(raw).expanduser()
+
+    expanded = Path(cleaned).expanduser()
+    if expanded.is_absolute():
+        return expanded
+
+    # A shortcut used as a PREFIX ("desktop/notes.txt", "downloads\\a\\b.txt").
+    # The model emits this form constantly, and without this branch it fell
+    # through to a bare relative path — which resolved against the process CWD,
+    # i.e. Jarvis's own source tree, and then still passed _is_safe_path because
+    # the project lives under the user's home. Files appeared to save fine and
+    # silently landed in the install directory.
+    parts = expanded.parts
+    if parts and parts[0].lower() in shortcuts:
+        return shortcuts[parts[0].lower()].joinpath(*parts[1:])
+
+    # Any other relative path: anchor to home rather than the CWD. The CWD is
+    # wherever Jarvis happened to be launched from, which is never where a user
+    # means for their file to go.
+    return Path.home() / expanded
 
 def _format_size(b: int) -> str:
     for unit in ["B", "KB", "MB", "GB", "TB"]:
@@ -143,7 +162,9 @@ def create_file(path: str, name: str = "", content: str = "") -> str:
             return f"Access denied: {target}"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
-        return f"File created: {target.name}"
+        # Report the full resolved path, not just the basename: a file written to
+        # the wrong directory used to look identical to a correct save.
+        return f"File created: {target}"
     except Exception as e:
         return f"Could not create file: {e}"
 
@@ -155,7 +176,7 @@ def create_folder(path: str, name: str = "") -> str:
         if not _is_safe_path(target):
             return f"Access denied: {target}"
         target.mkdir(parents=True, exist_ok=True)
-        return f"Folder created: {target.name}"
+        return f"Folder created: {target}"
     except Exception as e:
         return f"Could not create folder: {e}"
 

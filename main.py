@@ -524,10 +524,14 @@ class JarvisLive:
     def _on_mute_changed(self, is_muted: bool):
         """When mic is muted, flush any audio Gemini has buffered for this turn.
 
-        The realtime audio stream pauses while muted, so the API expects an
-        explicit audio_stream_end rather than a client_content turn — mixing
-        send_client_content into a send_realtime_input conversation makes the
-        server reject the request (websocket close 1007).
+        Uses an explicit audio_stream_end rather than a client_content turn —
+        mixing send_client_content into a send_realtime_input conversation makes
+        the server reject the request (websocket close 1007).
+
+        This only finalises the in-flight turn. _listen_audio keeps streaming
+        digital silence while muted, so the socket does not go idle and the
+        server will not close it with 1008; resuming real audio afterwards just
+        continues the stream.
         """
         if is_muted and self.session and self._loop:
             asyncio.run_coroutine_threadsafe(
@@ -748,15 +752,34 @@ class JarvisLive:
         print("[JARVIS] 🎤 Mic started")
         loop = asyncio.get_event_loop()
 
+        def _enqueue(data: bytes):
+            # put_nowait raises QueueFull inside the loop callback if the sender
+            # falls behind; dropping the newest frame is correct for realtime
+            # audio and keeps the error out of the event loop.
+            def _put():
+                try:
+                    self.out_queue.put_nowait(
+                        {"data": data, "mime_type": f"audio/pcm;rate={SEND_SAMPLE_RATE}"}
+                    )
+                except asyncio.QueueFull:
+                    pass
+            loop.call_soon_threadsafe(_put)
+
         def callback(indata, frames, time_info, status):
             with self._speaking_lock:
                 jarvis_speaking = self._is_speaking
             if not jarvis_speaking and not self.ui.muted:
-                data = indata.tobytes()
-                loop.call_soon_threadsafe(
-                    self.out_queue.put_nowait,
-                    {"data": data, "mime_type": f"audio/pcm;rate={SEND_SAMPLE_RATE}"}
-                )
+                _enqueue(indata.tobytes())
+            else:
+                # Gated: Jarvis is talking (don't let it hear itself) or the mic
+                # is muted. Previously this sent NOTHING, so the client went
+                # silent on the wire and the server eventually closed the session
+                # with 1008 "client inactivity" — guaranteed if the user muted
+                # and walked away. Send digital silence instead: the server hears
+                # no speech (so mute and echo-suppression still hold) while the
+                # connection stays active. An open mic in a quiet room streams
+                # effectively this already and does not trip the timeout.
+                _enqueue(bytes(len(indata.tobytes())))
 
         try:
             with sd.InputStream(
